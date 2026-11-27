@@ -151,8 +151,10 @@ mac_to_raw() {
     printf "$(printf '\\x%s' "$1" "$2" "$3" "$4" "$5" "$6")"
 }
 
-# "3085224E3A4962F20" (hex string) -> 8 raw bytes, or derive from MAC
-# The vendor string is 17 chars of hex; take the first 16 and pack them.
+# "46485454C2303199" (16 hex chars) -> 8 raw bytes
+# The GponSN key is exactly 16 hex chars: "FHTT" (4 bytes ASCII) followed by
+# 4 bytes of vendor-assigned serial.  Take the first 16 chars and pack them.
+# (Only when falling back to the 17-char SerialNumber does the cut matter.)
 serial_to_raw() {
     local s="$1"
     local n=${#s}
@@ -218,9 +220,26 @@ log "factory mounted at $FACTORY_DIR"
 RMAC=$(get_conf brmac)
 LMAC=$(get_conf eth1mac)
 PMAC=$(get_conf ponmac)
-SER=$(get_conf SerialNumber)
 
-log "brmac=$RMAC eth1mac=$LMAC ponmac=$PMAC SerialNumber=$SER"
+# PON 序列号必须取 GponSN，不能取 SerialNumber。
+#
+# 厂商 factory_conf 里两者是两个毫不相干的键（本机实测）：
+#
+#   GponSN       = 46485454C2303199    -> 46 48 54 54 C2 30 31 99
+#                                        "FHTT" + C2303199，与后盖标签
+#                                        FHTTG2303199 对应，这才是 OLT 认的序列号
+#   SerialNumber = 3085224E3A4962F20   -> 17 位厂商资产/追溯号，与 PON 注册无关
+#
+# 早先这里取的是 SerialNumber，再经 serial_to_raw 截前 16 位打包，结果 identity
+# 0x0c 写成了 30 85 22 4e 3a 49 62 f2 —— 开头不是 "FHTT"，OLT 侧不认，
+# 注册必然停在 O3/O4。已实测 ponctl identity 读出的就是这串错误值。
+SER=$(get_conf GponSN)
+if [ -z "$SER" ]; then
+    log "WARNING: factory_conf has no GponSN; falling back to SerialNumber"
+    SER=$(get_conf SerialNumber)
+fi
+
+log "brmac=$RMAC eth1mac=$LMAC ponmac=$PMAC GponSN=$SER"
 
 for v in "$RMAC" "$LMAC" "$PMAC"; do
     if [ -z "$v" ]; then
