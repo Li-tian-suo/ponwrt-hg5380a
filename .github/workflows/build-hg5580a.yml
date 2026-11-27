@@ -222,6 +222,29 @@ jobs:
           fi
           echo "OK: 三个 PON 前端包都支持 AN7583"
 
+      - name: Patch airoha-paged-bosa for FiberHome BDBOB calibration
+        run: |
+          # DTS 里 hg5580a 的光模块节点声明了 fiberhome,bdbob-calibration，
+          # 表示校准表是 FiberHome 自己的 fiberhomebdbob 容器（2048 B，
+          # payload 长度 @0x70、header 长度 @0x78、payload @0x80，无 CRC），
+          # 而不是 Airoha 的 APONCAL。
+          #
+          # 上游驱动只认 APONCAL，遇到 BDBOB 会判定校准无效，UX3363 的 RX
+          # 增益没有配置，无光时噪声被当成有效光信号，结果 airoha-xpon 反复做
+          # PMA recovery 刷日志。补丁按设备树属性 opt-in：没有该属性的板型
+          # 仍然走严格的 APONCAL 校验，不受影响。
+          f=feeds/pon_drivers/airoha-pon-frontends/src/airoha-paged-bosa-main.c
+          test -f "$f" || { echo "::error::$f missing"; exit 1; }
+          if patch -p1 -d feeds/pon_drivers --forward --batch \
+                   < board/airoha-paged-bosa-bdbob-calibration.patch; then
+            echo "bdbob patch applied"
+          else
+            echo "bdbob patch returned non-zero, verifying result"
+          fi
+          grep -q 'fiberhome,bdbob-calibration' "$f" \
+            || { echo "::error::bdbob calibration support not present"; exit 1; }
+          echo "OK: driver accepts FiberHome BDBOB calibration containers"
+
       - name: Provide libffi
         run: |
           # immortalwrt/packages 缺 libs/libffi，任何拉入 python3 的配置都会失败

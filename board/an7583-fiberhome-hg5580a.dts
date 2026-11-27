@@ -450,6 +450,21 @@
 		fiberhome,ben-active-high;
 		tx-disable-gpios = <&an7583_pinctrl 15 GPIO_ACTIVE_HIGH>;
 
+		/*
+		 * bosacal 分区里放的是 FiberHome 自己的 fiberhomebdbob 容器
+		 * （魔数 fiberhomebdbob @0x00，payload 长度 @0x70，header 长度
+		 * @0x78，payload @0x80，无 CRC），不是 Airoha 的 APONCAL。
+		 *
+		 * 上游 airoha-paged-bosa 只认 APONCAL，遇到 BDBOB 会判定校准无效，
+		 * UX3363 的 RX 增益就没被配置 —— 实测症状：即使不接光纤，
+		 * signal_detect 也报 1，airoha-xpon 反复做 PMA recovery（73 次以上）
+		 * 刷 dmesg，pon0 永远停在 wait-line-sync。
+		 *
+		 * 该属性让驱动侧补丁（board/airoha-paged-bosa-bdbob-calibration.patch）
+		 * 按 opt-in 方式解析 BDBOB；没有这个属性的其它板型仍走严格 APONCAL 校验。
+		 */
+		fiberhome,bdbob-calibration;
+
 		nvmem-cells = <&bosa_calibration>;
 		nvmem-cell-names = "calibration";
 		status = "okay";
