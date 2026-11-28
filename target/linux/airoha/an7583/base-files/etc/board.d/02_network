@@ -23,17 +23,24 @@ an7583_setup_interfaces()
 		;;
 	fiberhome,hg5580a|\
 	fiberhome,hg5580a-ubi)
-		# HG5580A 的铜口是 lan2/lan3/lan4 —— 本机没有 lan1，另有一个
-		# 独立 GbE eth1（MAC 24:e3:a4:xx:xx:21，走 gdm3）。全部并入
-		# br-lan，wan 直接绑 pon0；打开 wan 才会拉起 pon0 的
+		# 铜口共四个，全部并入 br-lan：
+		#   lan1        gdm3 直连，YT8821 2.5G PHY（dts: &gdm3 netdev-name）
+		#   lan2/3/4    mt7530 交换机口（conduit eth0）
+		# 本板没有独立的 eth1 —— 早先把这个分支写成
+		# "lan2 lan3 lan4 eth1"，会把实际在用的 lan1 漏在桥外，
+		# 并且给 netifd 一个不存在的 eth1。
+		#
+		# wan 直接绑 pon0；打开 wan 才会拉起 pon0 的
 		# PMA / PLOAM / OMCI 生命周期。
 		#
-		# 漏掉这个分支的后果（实测）：板型落到下面的 *) 兜底，只打印
-		# "Unsupported hardware. Network interfaces not initialized"，
-		# 不生成 /etc/board.json，82_config_generate 也就写不出
-		# /etc/config/network —— 刷完机没有任何 LAN 地址，192.168.1.1
-		# 直接 ERR_EMPTY_RESPONSE，只能靠串口救。
-		ucidef_set_interfaces_lan_wan "lan2 lan3 lan4 eth1" "pon0"
+		# 漏掉这个分支的后果（实测）：板型落到下面的 *) 兜底，
+		# 只打印 "Unsupported hardware. Network interfaces not
+		# initialized"，板型网络信息不写入 /etc/board.json，
+		# 99-default_network 于是给出 lan=eth0（交换机 conduit
+		# 本身，不是用户口），82_config_generate 写出的
+		# /etc/config/network 里 br-lan 只包含 eth0 —— 刷完机
+		# LAN 口全哑，192.168.1.1 直接 ERR_EMPTY_RESPONSE。
+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"
 		;;
 	*)
 		echo "Unsupported hardware. Network interfaces not initialized"

@@ -1,71 +1,63 @@
 #!/bin/sh
-# Give fstools a writable /tmp so mount_root will mount the UBIFS overlay.
+# Make / writable during preinit, so 82_config_generate can write
+# /etc/config/network and the box comes up with a LAN address on its own.
 #
-# The problem, established by reading fstools 2026.07.25 mount_root.c:
+# Two flash layouts exist for this board, and they need different handling:
 #
-#     static int start(int argc, char *argv[3])
-#     {
-#             char *dataname = "rootfs_data";
-#             ...
-#             data = volume_find(dataname);          /* line 45: finds ubi0_6 fine */
+#   1. single-UBI layout  (-ubi device variant, and the vendor HG5580A image)
+#      rootfs_data is a *UBIFS volume* inside a UBI container.  fstools
+#      mount_root() finds it by name, mounts it on /overlay and pivots /.
 #
-#             if (!getenv("PREINIT") && stat("/tmp/.preinit", &s))
-#                     return -1;                     /* line 47: bails out here */
+#   2. stock 13-partition layout  (Device/fiberhome_hg5580a)
+#      rootfs_data is a bare 72 MiB MTD partition (mtd7).  There is no UBIFS
+#      and the image ships neither mkfs.ubifs nor mkfs.jffs2, so
+#      volume_identify() cannot classify it and mount_root() gives up.
+#      Result on hardware: "overlay unavailable", read-only squashfs /,
+#      no /etc/config/network, no LAN.
 #
-#             ...
-#             switch (volume_identify(data)) {
-#             case FS_UBIFS:
-#                     mount_overlay(data);           /* never reached */
+# So: try fstools first (it is the only path that gives a *persistent* overlay),
+# and if that leaves us on squashfs, stack a ram-backed overlayfs on / ourselves.
+# The ram overlay is volatile, but config_generate regenerates /etc/config on
+# every boot, which is exactly what we need to get networking up unattended.
 #
-# The rootfs_data volume is present and healthy the whole time:
+# Why this runs at source time instead of via boot_hook_add:
 #
-#     Volume ID:   6 (on ubi0)
-#     Type:        dynamic
-#     Size:        1514 LEBs (192241664 bytes, 183.3 MiB)
-#     Name:        rootfs_data
+#   * boot_hook_add relies on `export -n "$hook=..."`, which in this busybox
+#     build clears the variable instead of assigning it, so every hook
+#     registered that way is silently dropped -- including OpenWrt's own
+#     do_mount_root from 80_mount_root.
 #
-# but /tmp is an empty directory inside the read-only squashfs during preinit, so the
-# sentinel creat() fails and PREINIT never gets set.  mount_root returns -1, the system
-# keeps running on squashfs, and the symptoms are:
+#   * this filename sorts before 80_mount_root, and /etc/preinit sources the
+#     directory in order, so running here is the right moment.
 #
-#     touch /etc/config/zzz  -> Read-only file system
-#     uci show network       -> Entry not found
-#     hostname               -> (none)
-#     /tmp/sysinfo           -> missing, so preinit_main never completed
-#     LuCI                   -> unreachable
+# /dev matters as much as /tmp: ubiattach talks to /dev/ubi_ctrl, and the
+# kernel log handle /dev/kmsg only exists once devtmpfs is mounted.
 #
-# Verified by hand on the device before writing this:
+# Verified by hand on the stock-layout unit (r0-272f773) before writing this:
 #
-#     # mount -t tmpfs tmpfs /tmp; : > /tmp/.preinit; PREINIT=1 /sbin/mount_root start
-#     UBIFS (ubi0:6): mounted UBI device 0, volume 6, name "rootfs_data"
-#     UBIFS (ubi0:6): FS size: 190717952 bytes (181 MiB, 1502 LEBs)
-#     mount_root: switching to ubifs overlay
-#
-#     # grep ' /overlay ' /proc/mounts
-#     /dev/ubi0_6 /overlay ubifs rw,noatime,assert=read-only,ubi=0,vol=6
-#     # grep ' / overlay ' /proc/mounts
-#     overlayfs:/overlay / overlay rw,noatime,lowerdir=/,upperdir=/overlay/upper,...
-#     # touch /etc/config/zzz && echo WRITE_OK
-#     WRITE_OK
-#
-# Two notes on why this file does its work at source time rather than via boot_hook_add:
-#
-#   * boot_hook_add relies on `export -n "$hook=..."`, which in this busybox build
-#     clears the variable instead of assigning it, so every hook registered that way is
-#     silently dropped -- including OpenWrt's own do_mount_root from 80_mount_root.
-#
-#   * this filename sorts before 80_mount_root, and /etc/preinit sources the directory
-#     in order, so running here happens at exactly the right moment.
-#
-# /dev matters as much as /tmp: ubiattach talks to /dev/ubi_ctrl and the kernel log
-# handle /dev/kmsg only exists once devtmpfs is mounted.
-#
-# The legacy layouts had a standalone "overlay" MTD partition; this image uses the
-# single-UBI layout where the writable volume is called rootfs_data, which fstools finds
-# by name.  No partition lookup is needed.
+#     # mount -t overlay overlay -o lowerdir=/,upperdir=/tmp/ov/upper,workdir=/tmp/ov/work /tmp/ovmnt
+#     # mount -o bind /tmp/ovmnt/etc /etc
+#     # touch /etc/_wtest && echo ETC_WRITABLE
+#     ETC_WRITABLE
+#     # /bin/board_detect && /bin/config_generate
+#     # ls -l /etc/config/network
+#     -rw------- 1 root root 387 /etc/config/network
+#     # ip addr show br-lan -> inet 192.168.1.1/24, state UP
+#     (PC: ping 192.168.1.1 -> reply; http://192.168.1.1/ -> 200)
 
 hg5580a_overlay_mounted() {
 	grep -qs ' /overlay ' /proc/mounts
+}
+
+hg5580a_root_is_overlay() {
+	grep -qs ' / overlay ' /proc/mounts
+}
+
+hg5580a_mount_ram_overlay() {
+	mkdir -p /tmp/overlay/upper /tmp/overlay/work 2>/dev/null
+	mount -t overlay overlay \
+		-o lowerdir=/,upperdir=/tmp/overlay/upper,workdir=/tmp/overlay/work \
+		/ 2>/dev/null
 }
 
 hg5580a_preinit_overlay() {
@@ -77,7 +69,8 @@ hg5580a_preinit_overlay() {
 		[ -c /dev/null ]    || mknod /dev/null    c 1 3 2>/dev/null
 	fi
 
-	# b. a writable /tmp, which is what the sentinel needs
+	# b. a writable /tmp: the mount_root sentinel needs it, and the ram
+	#    overlay keeps its upper/work dirs there
 	if ! grep -qs ' /tmp ' /proc/mounts; then
 		mkdir -p /tmp
 		mount -t tmpfs -o mode=1777,noatime,nosuid,nodev tmpfs /tmp 2>/dev/null
@@ -88,20 +81,22 @@ hg5580a_preinit_overlay() {
 	PREINIT=1
 	export PREINIT
 
-	# d. let fstools do the mount and the pivot.  Guarded so a boot that already
-	#    reached this through another path does not mount twice.
-	if ! hg5580a_overlay_mounted; then
-		PREINIT=1 /sbin/mount_root start >/dev/null 2>&1
+	# d. preferred path: let fstools mount the persistent overlay and pivot /
+	if ! hg5580a_overlay_mounted && ! hg5580a_root_is_overlay; then
+		PREINIT=1 /sbin/mount_root start 2>/dev/null
 	fi
 
-	# e. record the outcome where a serial-only console can show it
+	# e. fallback for the stock layout: ram-backed overlay on /
+	if ! hg5580a_overlay_mounted && ! hg5580a_root_is_overlay; then
+		hg5580a_mount_ram_overlay
+	fi
+
+	# f. record the outcome where a serial-only console can show it
 	if [ -w /dev/kmsg ]; then
-		if hg5580a_overlay_mounted; then
-			if grep -qs ' / overlay ' /proc/mounts; then
-				printf 'hg5580a-preinit: root pivoted onto UBIFS overlay\n' > /dev/kmsg
-			else
-				printf 'hg5580a-preinit: /overlay mounted (root not pivoted)\n' > /dev/kmsg
-			fi
+		if hg5580a_root_is_overlay; then
+			printf 'hg5580a-preinit: / is a writable overlay\n' > /dev/kmsg
+		elif hg5580a_overlay_mounted; then
+			printf 'hg5580a-preinit: /overlay mounted (root not pivoted)\n' > /dev/kmsg
 		else
 			printf 'hg5580a-preinit: overlay unavailable, staying on squashfs\n' > /dev/kmsg
 		fi
