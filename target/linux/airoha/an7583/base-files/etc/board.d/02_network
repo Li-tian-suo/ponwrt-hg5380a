@@ -21,6 +21,20 @@ an7583_setup_interfaces()
 		# Opening wan starts the pon0 PMA, PLOAM, and OMCI lifecycle.
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"
 		;;
+	fiberhome,hg5580a|\
+	fiberhome,hg5580a-ubi)
+		# HG5580A 的铜口是 lan2/lan3/lan4 —— 本机没有 lan1，另有一个
+		# 独立 GbE eth1（MAC 24:e3:a4:xx:xx:21，走 gdm3）。全部并入
+		# br-lan，wan 直接绑 pon0；打开 wan 才会拉起 pon0 的
+		# PMA / PLOAM / OMCI 生命周期。
+		#
+		# 漏掉这个分支的后果（实测）：板型落到下面的 *) 兜底，只打印
+		# "Unsupported hardware. Network interfaces not initialized"，
+		# 不生成 /etc/board.json，82_config_generate 也就写不出
+		# /etc/config/network —— 刷完机没有任何 LAN 地址，192.168.1.1
+		# 直接 ERR_EMPTY_RESPONSE，只能靠串口救。
+		ucidef_set_interfaces_lan_wan "lan2 lan3 lan4 eth1" "pon0"
+		;;
 	*)
 		echo "Unsupported hardware. Network interfaces not initialized"
 		;;
