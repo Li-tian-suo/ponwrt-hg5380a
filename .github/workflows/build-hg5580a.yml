@@ -141,7 +141,7 @@ jobs:
               p.write_text(new)
           print('removed %d pre-existing block(s)' % n)
 
-          if re.search(r'^define Device/fiberhome_hg5580a\b', new, re.M):
+          if re.search(r'^define Device/fiberhome_hg5580a[ \t]*$', new, re.M):
               sys.exit('ERROR: an hg5580a define survived removal')
           PY
 
