@@ -4,6 +4,13 @@ English | [简体中文](README_zh.md)
 
 PonWrt is based on [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) and adds support for Airoha AN7581 and AN7583 PON devices.
 
+> **This fork — `Li-tian-suo/ponwrt-hg5380a`, branch `Ponwrt-5380A`** — tracks
+> [pbs05/ponwrt](https://github.com/pbs05/ponwrt) and additionally targets the
+> FiberHome **HG5580A / HG5380A** (AN7583), together with the PON bring-up
+> fixes needed to make them dial. Measured optical and throughput numbers, and
+> the known NPU limitation, are documented
+> [below](#fiberhome-hg5580a--hg5380a-an7583).
+
 ## ⚠️ Disclaimer
 
 PonWrt is an open-source firmware project intended for research and development.
@@ -29,6 +36,110 @@ The authors and contributors are not responsible for device damage, network serv
 | AN7581 | ZNXT ZN515XG-D | `znxt_zn515xg-d` | `reservearea` |
 | AN7581 | H3C HM2004-DU | `h3c_hm2004-du` | `factory` |
 | AN7583 | Nokia XG-040G-MF | `nokia_xg-040g-mf`, `nokia_xg-040g-mf-ubi` | `bosa`, `ri` |
+| AN7583 | FiberHome HG5580A | `fiberhome_hg5580a`, `fiberhome_hg5580a-ubi` | `bosa`, `ri` |
+| AN7583 | FiberHome HG5380A | `fiberhome_hg5380a`, `fiberhome_hg5380a-ubi` | `bosa`, `ri` |
+
+## FiberHome HG5580A / HG5380A (AN7583)
+
+Both units are the same AN7583 design with a different optical front end and
+2.5G PHY, and the image is shared, so one build flashes either board.
+
+| | HG5580A | HG5380A |
+| --- | --- | --- |
+| SoC | Airoha AN7583, 2× ARM Cortex-A53 | same |
+| Optical front end | UX3363 paged BOSA (i2c 0x51) | EN7572 |
+| 2.5G PHY | Motorcomm YT8821 | Airoha EN8811H |
+| NAND | FORESEE F35SQB002G (raw ID `0x52 0x52`) | same |
+| Boot | vendor U-Boot; UBI with `fip`, `ubootenv`, `bosa`, `ri`, `fit` | same |
+| Calibration / identity | `bosa`, `ri` volumes | same |
+| Image | `ponwrt-...hg5580a-ubi-squashfs-sysupgrade.itb` (also boots the HG5380A) | same |
+
+Supported line modes are XG-PON and 10G-EPON (10G/1G); the front end rejects
+every other mode with `-EOPNOTSUPP`.
+
+### Measured: optical link (XG-PON, ZTEG OLT)
+
+| Metric | Value |
+| --- | --- |
+| ONU state | `O5`, ONU-ID 170, `xgtc_sync: in-sync` |
+| CTC LOID authentication | `status = 1` (accepted) |
+| RX optical power | −14.7 dBm |
+| TX optical power | 3.4 – 3.5 dBm |
+| TX bias current | 17.7 – 18.2 mA |
+| BOSA temperature | 50.9 – 52.5 °C |
+| BOSA supply | 3.26 V |
+| PCS profile | `xgpon`, `phy_ready: 1`, `rx_active: 1` |
+| Data path | `configured: 1`, 4 entries — VLAN 41 (WAN), 45, 46, 50 (multicast) |
+| Calibration | `ready`; the `bosa` volume survives sysupgrade |
+| PPPoE | dials, 0 % packet loss, public egress works |
+
+EPON was **not** validated against an EPON OLT — only the XG-PON path was
+tested end to end. Note also that switching a *running* line from EPON back to
+XG-PON wedges this hardware (the PCS register window stops answering, no poll
+timeout can recover it and only the watchdog reset brings the box back), so a
+line-mode change is applied through a reboot.
+
+### Measured: throughput
+
+| Path | Result |
+| --- | --- |
+| LAN, 2.5G port, 8 parallel streams | **2454 Mbit/s** (line rate) |
+| LAN, 4 streams / single stream | 1198 / 628 – 820 Mbit/s |
+| WAN over PPPoE, gigabit plan | **≈ 600 Mbit/s** |
+| Forwarding CPU load at ≈ 528 Mbit/s | 84 – 89 % of the 2 cores |
+| Latency / loss to 223.5.5.5 | 15 – 16 ms, 0 % |
+| Cold boot to a working WAN | ≈ 30 s |
+
+The LAN side is not the bottleneck — switch and PHY saturate 2.5G. The WAN
+ceiling is software forwarding, see the next section.
+
+### Known limitation: the NPU is not supported
+
+The AN7583 has a hardware forwarding engine (NPU/PPE) that this tree does not
+use, so **every packet is forwarded in software by the two Cortex-A53 cores**.
+That is what caps a gigabit line at about 600 Mbit/s.
+
+All the pieces are present — the driver is built (`CONFIG_NET_AIROHA_NPU=y`),
+the firmware blobs ship in `/lib/firmware/airoha/`, and `an7583.dtsi` declares
+the node — but the board DTS keeps it off:
+
+```dts
+&npu {
+	status = "disabled";
+};
+```
+
+Enabling it earlier hung the SoC shortly after
+`airoha-npu 1e900000.npu: NOTICE: Get secure key in flash`, followed by a
+watchdog reset. Working on this is risky on these boards: there is no working
+serial console and only a single UBI slot, so a bad boot depends on the vendor
+U-Boot recovery path. Bring-up has been left out of scope.
+
+There is a related consequence worth knowing: hardware flow offload must stay
+off as well. nft's offload path calls `airoha_ppe_setup_tc_block_cb()` for a
+PPE that never comes up, that call never returns, and each new flow parks
+another kworker in D state — 63 stuck tasks and a load average of 124 were
+measured on an idle link. `99-firewall-offload` keeps `flow_offloading_hw` at
+0 (and software flow offload on) so this cannot happen.
+
+### Fixes carried by this fork
+
+* `kmod-airoha-paged-bosa` was restricted to AN7581, so on AN7583 the paged
+  BOSA driver could not be selected: no front end, i2c 0x51 unbound, and
+  EPON/XG-PON dialing never started.
+* `02_network` matches the `-ubi` board names, so `lan1..4` join `br-lan` and
+  `wan` binds to `pon0` — which is what starts the PMA/PLOAM/OMCI lifecycle.
+* `03_pon_data` describes the `bosa` and `ri` volumes; without it
+  `/etc/board.json` carries no PON data and `pon-board-identity list` fails.
+* A LoID entered in LuCI now takes effect: `airoha-pond` reads
+  `/etc/config/pon` once at startup and nothing listened for `config.change`,
+  so the OLT kept answering `loid-not-found`.
+* Restarting the PON agent no longer leaves the WAN dead: the line is
+  re-registered, which makes the OLT resend its configuration.
+* `firewall4` only emits the bridge flowtable when the kernel accepts it —
+  otherwise the one rejected rule discards the whole ruleset and the device is
+  left with no firewall.
+* `platform.sh` uses the fitblk upgrade path for the `-ubi` boards.
 
 ## Build
 
