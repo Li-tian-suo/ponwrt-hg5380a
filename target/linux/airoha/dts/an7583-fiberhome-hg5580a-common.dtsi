@@ -525,67 +525,35 @@
 };
 
 /*
- * AN7583 NPU（硬件转发加速）—— 关闭。
+ * AN7583 NPU —— 硬件流卸载(FOE)的前置条件。
  *
- * 【结论先行】这块板子上开 NPU 会让设备无法启动，只能停在 U-Boot / 反复重启。
+ * 不打开时 eth->npu 永远为 NULL,airoha_ppe_offload_setup() 无法完成,
+ * flow_offloading_hw 建立不起来,转发只能由两个 A53 核软件完成:实测约
+ * 600 Mbit/s 封顶,此时 CPU 已占用 85% 以上;新流涌入时还会有大量 kworker
+ * 卡在 D 状态。
  *
- * 实测记录（2026-11-11，HG5580A）：
- * 把这一节改成 status = "okay" 编译（镜像 33865998 B, md5 0f84fd3ddde3abdfbfa82b14b93b1f5a）
- * 并刷入后，串口能走到
+ * 固件不是本文件的作者写的。它来自 ClankerNPU 项目,功劳归
+ *   ClankerConstruction  https://github.com/ClankerConstruction/ClankerNPU
+ *   Sirherobrine23      https://github.com/Sirherobrine23/ClankerNPU (fork)
+ * 两个仓库目前都没有 LICENSE 文件,所以这份 blob 属于"自行构建自用"性质,
+ * 不要当作通用固件对外分发。
  *
- *     FIT: Selected configuration: "config-1" (OpenWrt fiberhome_hg5580a-ubi)
- *     VFS: Mounted root (squashfs filesystem) readonly on device 259:0.
- *     Run /sbin/init as init process
- *     init: - preinit -
+ * 固件必须用 ClankerNPU 那一版,不能用厂商 blob。厂商 an7583_npu_rv32.bin
+ * 的 package 表里没有本机的芯片(fam 16, rev 19),chip_cap_query() 查表
+ * 失败后它会写 0x1FB00040 复位整个 SoC —— 表现是内核已经跑到 preinit 约
+ * 3.5 秒后毫无征兆地重启,没有任何 oops。给 ClankerNPU 的能力表补上 rev 19
+ * 之后六个 hart 正常起来,实测:
  *
- * 然后停住不再前进，网络完全不通，最后表现为停在 U-Boot 或反复重启。
- * 整段内核日志里没有出现任何 airoha-npu 的 probe 输出，也没有
- * "NPU fw version"，说明它连 probe 都没走完。
+ *   /sys/kernel/debug/ppe/config    npu_attached: 1
+ *   /proc/net/nf_conntrack          [HW_OFFLOAD]
+ *   约 400 Mbit/s 转发时 CPU 空闲 96~97%
  *
- * 这与本项目早先在 HG5380A 上的观察一致（同 SoC、同驱动、同固件）：
- *
- *     airoha-npu 1e900000.npu: NOTICE:  Get secure key in flash
- *     → 看门狗复位
- *
- * 也就是说 5380A 和 5580A 都有这个问题，不是单板偶发。
- *
- * ---------------------------------------------------------------------------
- * 复位后排查过的、确认【不是】原因的部分，留给下次继续：
- *
- * 1. "Get secure key in flash" 这句在当前驱动源码里不存在。
- *    drivers/net/ethernet/airoha/ 与 target/linux/airoha/patches-6.18/
- *    全树 grep 均无命中。所以那句话来自另一版驱动，不能用来判断现在的
- *    失败点，但也不能据此认为问题已消失 —— 实测它仍然起不来。
- *
- * 2. 构建侧是齐的，不是"忘了打包":
- *        CONFIG_NET_AIROHA_NPU=y                （config-6.18）
- *        airoha_npu.o 已链接进 airoha-eth（airoha-eth-y 只含 eth+ppe，
- *        npu 由 obj-$(CONFIG_NET_AIROHA_NPU) 单独进 built-in.a）
- *        /lib/firmware/airoha/an7583_npu_rv32.bin   85432 B < 0x200000
- *        /lib/firmware/airoha/an7583_npu_data.bin    3244 B < 0x10000
- *        固件名与 an7583_npu_soc_data 里 NPU_AN7583_FIRMWARE_* 一致
- *    DTB 也确认过是 status = "okay"（dtc -I dtb -O dts 验过）。
- *
- * 3. 本树已带两条针对性修复，仍未解决:
- *        924-net-airoha-npu-use-coherent-mailbox-dma.patch
- *            mailbox 改 coherent DMA（原来 CPU 写的消息 NPU 可能看不到）
- *        926-net-airoha-npu-bound-mailbox-wait.patch
- *            给 mailbox 等待加时限，避免无限阻塞
- *
- * 4. 同 SoC 其他板子（an7583-evb、an7583-evb-emmc、nokia_xg-040g、
- *    an7581-hg5382a）都写 status = "okay"，但它们都没在这块板子上验证过，
- *    不能当作本板也能开.
- *
- * 下次若要继续调，必须走【不落 flash】的路径（initramfs + U-Boot tftp/
- * XMODEM 引导），确认 NPU 能起来之后再进 sysupgrade，否则每次失败都要
- * 从 U-Boot 恢复。
- * ---------------------------------------------------------------------------
- *
- * 影响面：npu 关闭时 airoha_ppe_init() 走软件路径，基本转发和 NAT 不受
- * 影响，只是没有硬件流表卸载（PPE flow offload）。日常路由/测速不受阻。
+ * 固件来源、署名、补丁内容与重现步骤见 docs/clanker-npu-firmware.md。
  */
 &npu {
-	status = "disabled";
+	status = "okay";
+	firmware-name = "airoha/an7583_npu_rv32_clanker.bin",
+			"airoha/an7583_npu_data_clanker.bin";
 };
 
 &pon_pcs {
