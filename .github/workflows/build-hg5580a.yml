@@ -117,8 +117,12 @@ jobs:
           # in the shape this script expects. Guessing would append a second
           # definition and register the device twice, which only surfaces much
           # later as a confusing duplicate-target error.
-          n_def  = len(re.findall(r'^define Device/fiberhome_hg5580a\b', s, re.M))
-          n_td   = len(re.findall(r'^TARGET_DEVICES \+= fiberhome_hg5580a\b', s, re.M))
+          # NB: anchor to end of line, not \b -- a word boundary also matches between
+          # "fiberhome_hg5580a" and the "-ubi" suffix, which would count the
+          # fiberhome_hg5580a-ubi definition as a second bare hg5580a block and
+          # make this guard fail on a perfectly valid an7583.mk.
+          n_def  = len(re.findall(r'^define Device/fiberhome_hg5580a[ \t]*$', s, re.M))
+          n_td   = len(re.findall(r'^TARGET_DEVICES \+= fiberhome_hg5580a[ \t]*$', s, re.M))
           pat = re.compile(
               r'define Device/fiberhome_hg5580a\n(?:.*?\n)*?endef\n'
               r'TARGET_DEVICES \+= fiberhome_hg5580a\n'
