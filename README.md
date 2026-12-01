@@ -7,8 +7,8 @@ PonWrt is based on [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) and
 > **This fork — `Li-tian-suo/ponwrt-hg5380a`, branch `Ponwrt-5380A`** — tracks
 > [pbs05/ponwrt](https://github.com/pbs05/ponwrt) and additionally targets the
 > FiberHome **HG5580A / HG5380A** (AN7583), together with the PON bring-up
-> fixes needed to make them dial. Measured optical and throughput numbers, and
-> the known NPU limitation, are documented
+> fixes needed to make them dial and **working NPU hardware flow offload**.
+> Measured optical and throughput numbers and the NPU details are documented
 > [below](#fiberhome-hg5580a--hg5380a-an7583).
 
 ## ⚠️ Disclaimer
@@ -85,42 +85,91 @@ line-mode change is applied through a reboot.
 | --- | --- |
 | LAN, 2.5G port, 8 parallel streams | **2454 Mbit/s** (line rate) |
 | LAN, 4 streams / single stream | 1198 / 628 – 820 Mbit/s |
-| WAN over PPPoE, gigabit plan | **≈ 600 Mbit/s** |
-| Forwarding CPU load at ≈ 528 Mbit/s | 84 – 89 % of the 2 cores |
+| WAN over PPPoE, gigabit plan (NPU off) | ≈ 600 Mbit/s, 84 – 89 % of the 2 cores |
+| WAN over PPPoE (NPU on) | **96 – 97 % CPU idle** at ≈ 400 Mbit/s forwarded |
 | Latency / loss to 223.5.5.5 | 15 – 16 ms, 0 % |
 | Cold boot to a working WAN | ≈ 30 s |
 
-The LAN side is not the bottleneck — switch and PHY saturate 2.5G. The WAN
-ceiling is software forwarding, see the next section.
+The LAN side is not the bottleneck — switch and PHY saturate 2.5G. The old
+600 Mbit/s WAN ceiling was software forwarding; enabling the NPU removes it, see
+the next section.
 
-### Known limitation: the NPU is not supported
+### The NPU now works: hardware flow offload is on
 
-The AN7583 has a hardware forwarding engine (NPU/PPE) that this tree does not
-use, so **every packet is forwarded in software by the two Cortex-A53 cores**.
-That is what caps a gigabit line at about 600 Mbit/s.
+The AN7583 has a hardware forwarding engine (NPU/PPE). This branch **enables it**,
+so forwarding no longer runs on the two Cortex-A53 cores — which is exactly what
+used to cap a gigabit line at about 600 Mbit/s.
 
-All the pieces are present — the driver is built (`CONFIG_NET_AIROHA_NPU=y`),
-the firmware blobs ship in `/lib/firmware/airoha/`, and `an7583.dtsi` declares
-the node — but the board DTS keeps it off:
+Getting there uncovered a well-hidden bug. The board DTS said
+`status = "disabled"`, but **turning the node on is not enough: the vendor NPU
+firmware resets the whole SoC.**
 
-```dts
-&npu {
-	status = "disabled";
-};
+The vendor blob `an7583_npu_rv32.bin` reads the chip id, looks it up in a
+package capability table, and on a miss writes `0x1FB00040 = 0x80000001`. This
+board reports:
+
+```
+id=0x00100000  fam=16  variant=0x02019083  rev=19
 ```
 
-Enabling it earlier hung the SoC shortly after
-`airoha-npu 1e900000.npu: NOTICE: Get secure key in flash`, followed by a
-watchdog reset. Working on this is risky on these boards: there is no working
-serial console and only a single UBI slot, so a bad boot depends on the vendor
-U-Boot recovery path. Bring-up has been left out of scope.
+The table covers fam 16 rev 0–13, 16, 18, 21, 22 and 28 — **rev 19 is missing**.
 
-There is a related consequence worth knowing: hardware flow offload must stay
-off as well. nft's offload path calls `airoha_ppe_setup_tc_block_cb()` for a
-PPE that never comes up, that call never returns, and each new flow parks
-another kworker in D state — 63 stuck tasks and a load average of 124 were
-measured on an idle link. `99-firewall-offload` keeps `flow_offloading_hw` at
-0 (and software flow offload on) so this cannot happen.
+The failure is extremely misleading: the kernel boots all the way to
+`init: - preinit -` (about 3.5 s) and *then* resets, with no oops and no kernel
+message at all. The reset is issued by the firmware itself, so the kernel cannot
+intercept it and nothing shows up in `dmesg`. That is why this was mistaken for a
+driver or watchdog problem for so long.
+
+Both boards now load a **ClankerNPU** build with `rev 19` added to its capability
+table. Measured:
+
+| Metric | Before | After |
+| --- | --- | --- |
+| Forwarding ceiling | ≈ 600 Mbit/s (CPUs above 85%) | no longer CPU-bound |
+| CPU idle at ≈ 400 Mbit/s | — | **96 – 97 %** |
+| `/proc/net/nf_conntrack` | no `[HW_OFFLOAD]` | **`[HW_OFFLOAD]`** |
+| `/sys/kernel/debug/ppe/config` | `npu_attached: 0` | **`npu_attached: 1`** |
+| `dmesg \| grep -c "cannot find device node npu"` | 1724 | **0** |
+| D-state tasks under new flows | 63, loadavg up to 124 | **0, loadavg 0.0x** |
+
+On the serial console a healthy NPU looks like this (the firmware prints straight
+to the host `ttyS0` at 115200):
+
+```
+[C0]  bite my shiny metal NPU
+[C0]NPU cluster 20220707: cores enabled ff, running 3f     <- 6 harts running
+```
+
+> **Credit**
+>
+> The NPU firmware is **not ours**. It comes from the **ClankerNPU** project, a
+> bare-metal firmware for the AN7552 / AN7581 / AN7583 NPU, and the credit
+> belongs to its authors:
+>
+> * original: [ClankerConstruction/ClankerNPU](https://github.com/ClankerConstruction/ClankerNPU) — by **ClankerConstruction**
+> * fork: [Sirherobrine23/ClankerNPU](https://github.com/Sirherobrine23/ClankerNPU) — by **Sirherobrine23** (Matheus Sampaio Queiroga)
+>
+> **Many thanks to ClankerConstruction and Sirherobrine23.** Our delta over their
+> tree is small: one capability-table entry for `rev 19` plus two debug-time
+> build options.
+>
+> ⚠️ Neither repository has a LICENSE file, so this blob is
+> "build it yourself, use it yourself" material — **do not redistribute it as a
+> generic firmware**; ask the authors first. Full provenance, patches and
+> reproduction steps: [docs/clanker-npu-firmware.md](docs/clanker-npu-firmware.md).
+
+With the NPU up, hardware flow offload (`flow_offloading_hw`) can be enabled
+safely and `99-firewall-offload` has been relaxed accordingly. Firmware selection
+goes through the board DTS `firmware-name`; the vendor blobs are left in the tree,
+so switching back is a one-line change.
+
+## Documentation
+
+* [docs/clanker-npu-firmware.md](docs/clanker-npu-firmware.md) — NPU firmware provenance, credit, licensing and reproduction steps
+* [docs/hg5380a-vs-hg5580a-hardware.md](docs/hg5380a-vs-hg5580a-hardware.md) — hardware differences between the two boards
+* [docs/hg5580a-flash-guide.md](docs/hg5580a-flash-guide.md) — flashing guide
+* [docs/flashing-and-recovery-full.md](docs/flashing-and-recovery-full.md) — flashing and recovery
+* [PROGRESS.md](PROGRESS.md) — porting log
 
 ### Fixes carried by this fork
 
@@ -140,6 +189,9 @@ measured on an idle link. `99-firewall-offload` keeps `flow_offloading_hw` at
   otherwise the one rejected rule discards the whole ruleset and the device is
   left with no firewall.
 * `platform.sh` uses the fitblk upgrade path for the `-ubi` boards.
+* **AN7583 NPU enabled** with a ClankerNPU build taught about this board's
+  `fam 16 / rev 19`, which makes hardware flow offload work; see the NPU
+  section above.
 
 ## Build
 
