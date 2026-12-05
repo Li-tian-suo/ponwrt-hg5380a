@@ -343,10 +343,28 @@ jobs:
             done < <(sed -n 's/^\(CONFIG_PACKAGE_.*\)=y$/\1/p' configs/hg5380a-packages.config)
           fi
 
+      - name: Restore download cache
+        id: dl-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          key: hg5380a-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            hg5380a-dl-v1-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Download sources
         run: make download -j8 || make download -j1 V=s
 
+      - name: Save download cache
+        if: steps.dl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: dl
+          key: ${{ steps.dl-cache.outputs.cache-primary-key }}
+
       - name: Compile
+        id: compile
         run: make -j$(nproc) || make -j1 V=s
 
       - name: Assemble U-Boot FIP (best effort)
@@ -404,7 +422,15 @@ jobs:
           set -euo pipefail
           IMG=bin/targets/airoha/an7583
           mapfile -t manifests < <(find "$IMG" -maxdepth 1 -type f -name '*fiberhome_hg5380a*.manifest')
-          test "${#manifests[@]}" -gt 0
+          # This target can emit a shared target manifest, as confirmed by the
+          # successful full build. Accept it only when the sole selected device
+          # is HG5380A.
+          if [ "${#manifests[@]}" -eq 0 ]; then
+            test "$(grep -c '^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_.*=y$' .config)" -eq 1
+            grep -Fxq CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5380a=y .config
+            mapfile -t manifests < <(find "$IMG" -maxdepth 1 -type f -name '*airoha-an7583.manifest')
+          fi
+          test "${#manifests[@]}" -eq 1
           for pkg in luci-app-openclash adblock-fast luci-app-adblock-fast vlmcsd luci-app-vlmcsd ttyd luci-app-ttyd miniupnpd-nftables luci-app-upnp kmod-phy-motorcomm kmod-airoha-paged-bosa kmod-airoha-xpon airoha-an7583-npu-firmware; do
             grep -hE "^$pkg[[:space:]]" "${manifests[@]}" >/dev/null || { echo "::error::Missing firmware package: $pkg"; exit 1; }
           done
@@ -431,7 +457,7 @@ jobs:
           find bin/targets/airoha/an7583/packages bin/packages/aarch64_cortex-a53 -type f -print0 | sort -z | xargs -0 -r sha256sum > custom-buildinfo/packages-sha256.txt
 
       - name: Upload custom module repository
-        if: ${{ (inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom')) == 'custom' }}
+        if: ${{ always() && steps.compile.outcome == 'success' && (inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom')) == 'custom' }}
         uses: actions/upload-artifact@v4
         with:
           name: hg5380a-custom-kmods-and-dependencies
