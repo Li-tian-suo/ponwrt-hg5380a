@@ -114,9 +114,6 @@ jobs:
           #
           # 删掉后能减少克隆体积，也让 make defconfig 少解析大量无关 Kconfig。
           sed -i '/^src-git video /d; /^src-git telephony /d' feeds.conf.default
-          if [ "$PROFILE" = custom ]; then
-            grep -q '^src-git openclash ' feeds.conf.default || printf '%s\n' 'src-git openclash https://github.com/vernesong/OpenClash.git' >> feeds.conf.default
-          fi
           echo "profile = $PROFILE"
           cat feeds.conf.default
 
@@ -168,8 +165,12 @@ jobs:
         run: |
           ./scripts/feeds install -a
           if [ "${{ inputs.profile || 'custom' }}" = custom ]; then
-            ./scripts/feeds install -f -p openclash luci-app-openclash
-            test -f package/feeds/openclash/luci-app-openclash/Makefile
+            # ImmortalWrt LuCI already supplies OpenClash; avoid duplicate feeds.
+            test -f package/feeds/luci/luci-app-openclash/Makefile || {
+              echo "::error::OpenClash missing from ImmortalWrt LuCI feed"
+              exit 1
+            }
+            grep -E '^PKG_VERSION[[:space:]]*:=' package/feeds/luci/luci-app-openclash/Makefile
           fi
 
       - name: Drop packages with Kconfig recursion
@@ -290,7 +291,7 @@ jobs:
             mkdir -p custom-buildinfo
             cp .config custom-buildinfo/selected.config
             grep -E '^CONFIG_PACKAGE_kmod-.*=[ym]$' .config > custom-buildinfo/kmod-selection.txt
-            for feed in packages luci routing pon_drivers pon_userspace openclash; do printf '%s ' "$feed"; git -C "feeds/$feed" rev-parse HEAD; done > custom-buildinfo/feeds-commits.txt
+            for feed in packages luci routing pon_drivers pon_userspace; do printf '%s ' "$feed"; git -C "feeds/$feed" rev-parse HEAD; done > custom-buildinfo/feeds-commits.txt
           fi
           if [ "$PROFILE" = "full" ]; then
             echo "--- requested packages not selected after defconfig ---"
