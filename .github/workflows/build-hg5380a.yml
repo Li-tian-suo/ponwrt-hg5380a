@@ -19,13 +19,13 @@ on:
         default: full
 
 # 同一分支、同一档位只保留最新一次构建；三个档位互不取消。
-# push 构建 custom，手动构建仍可选 minimal/full/custom。
+# push 默认构建 custom，提交信息含 [build-full] 时单独构建 full；手动仍可选三个档位。
 # 一次全量编译要 60~120 分钟，之前连续推送几次修复，导致 4 个构建并行跑，
 # 每个都在验证几乎同一件事，白烧 runner 时间。
 # 加了 cancel-in-progress 后，新推送会自动取消同分支的旧构建。
 # 注意：只对同 ref 生效，main/Ponwrt-5380A 之间互不影响。
 concurrency:
-  group: hg5380a-${{ github.ref }}-${{ inputs.profile || 'custom' }}
+  group: hg5380a-${{ github.ref }}-${{ inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom') }}
   cancel-in-progress: true
 
 jobs:
@@ -101,7 +101,7 @@ jobs:
 
       - name: Trim feeds
         env:
-          PROFILE: ${{ inputs.profile || 'custom' }}
+          PROFILE: ${{ inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom') }}
         run: |
           # 两个档位都删掉对 HG5380A 完全无用的 feed。
           #
@@ -164,7 +164,7 @@ jobs:
       - name: Install feeds
         run: |
           ./scripts/feeds install -a
-          if [ "${{ inputs.profile || 'custom' }}" = custom ]; then
+          if [ "${{ inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom') }}" = custom ]; then
             # ImmortalWrt LuCI already supplies OpenClash; avoid duplicate feeds.
             test -f package/feeds/luci/luci-app-openclash/Makefile || {
               echo "::error::OpenClash missing from ImmortalWrt LuCI feed"
@@ -197,9 +197,33 @@ jobs:
                  package/feeds/packages/squeezelite \
                  package/feeds/luci/luci-app-fwknopd 2>/dev/null || true
 
+      - name: Resolve AN7583 package ownership
+        run: |
+          # Board base-files owns the AN7583-specific temperature reader and ACL.
+          # Keep autocore CPU information and rpcd reload, but omit those two
+          # overlapping paths from autocore for this board target.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('package/emortal/autocore/Makefile')
+          s = p.read_text()
+          for f in ('target/linux/airoha/an7583/base-files/sbin/tempinfo',
+                    'target/linux/airoha/an7583/base-files/usr/share/rpcd/acl.d/luci-mod-status-autocore.json'):
+              assert Path(f).is_file(), f
+          before = 'ifneq ($(filter ipq% mediatek% qualcommax% airoha%, $(TARGETID)),)'
+          assert s.count(before) == 1
+          s = s.replace(before, before + '\nifneq ($(CONFIG_TARGET_airoha_an7583),y)')
+          before = '\t$(INSTALL_BIN) ./files/tempinfo $(1)/sbin/\nendif'
+          assert s.count(before) == 1
+          s = s.replace(before, before + '\nendif')
+          before = '\t$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d\n\t$(CP) ./files/luci-mod-status-autocore.json $(1)/usr/share/rpcd/acl.d/'
+          assert s.count(before) == 1
+          s = s.replace(before, 'ifneq ($(CONFIG_TARGET_airoha_an7583),y)\n' + before + '\nendif')
+          p.write_text(s)
+          PY
+
       - name: Configure
         env:
-          PROFILE: ${{ inputs.profile || 'custom' }}
+          PROFILE: ${{ inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom') }}
         run: |
           echo "profile = $PROFILE"
           if [ "$PROFILE" = custom ]; then
@@ -274,6 +298,23 @@ jobs:
           EOF
           sed -i 's/^ *//' .config
           make defconfig
+          # Standalone i2c-tools provides full functionality. If selected for
+          # the image, disable only the five duplicate BusyBox applets.
+          if grep -Fxq CONFIG_PACKAGE_i2c-tools=y .config; then
+            for applet in I2CDETECT I2CDUMP I2CGET I2CSET I2CTRANSFER; do
+              for mode in CONFIG DEFAULT; do
+                sym="CONFIG_BUSYBOX_${mode}_${applet}"
+                sed -i -E "/^(# )?${sym}(=| is not set)/d" .config
+                printf '# %s is not set\n' "$sym" >> .config
+              done
+            done
+            make defconfig
+            grep -Fxq CONFIG_PACKAGE_i2c-tools=y .config
+            if grep -Eq '^CONFIG_BUSYBOX_(CONFIG|DEFAULT)_I2C(DETECT|DUMP|GET|SET|TRANSFER)=y$' .config; then
+              echo "::error::BusyBox I2C applet conflicts with i2c-tools"
+              exit 1
+            fi
+          fi
           echo "--- device selection ---"
           grep -E '^CONFIG_TARGET_DEVICE_airoha' .config | grep '=y' || {
             echo "设备未被选中，请检查 an7583.mk 里的设备名"; exit 1; }
@@ -309,7 +350,7 @@ jobs:
         run: make -j$(nproc) || make -j1 V=s
 
       - name: Assemble U-Boot FIP (best effort)
-        if: ${{ (inputs.profile || 'custom') != 'custom' }}
+        if: ${{ (inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom')) != 'custom' }}
         continue-on-error: true
         run: |
           # 仓库 tools/ 里没有 fiptool，用 TF-A 自带的构建
@@ -357,7 +398,7 @@ jobs:
           find "$IMG" -maxdepth 1 -type f -name '*sysupgrade*' -printf '  %f  %s 字节\n'
 
       - name: Verify custom firmware and module packages
-        if: ${{ (inputs.profile || 'custom') == 'custom' }}
+        if: ${{ (inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom')) == 'custom' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -390,7 +431,7 @@ jobs:
           find bin/targets/airoha/an7583/packages bin/packages/aarch64_cortex-a53 -type f -print0 | sort -z | xargs -0 -r sha256sum > custom-buildinfo/packages-sha256.txt
 
       - name: Upload custom module repository
-        if: ${{ (inputs.profile || 'custom') == 'custom' }}
+        if: ${{ (inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom')) == 'custom' }}
         uses: actions/upload-artifact@v4
         with:
           name: hg5380a-custom-kmods-and-dependencies
@@ -404,7 +445,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hg5380a-${{ inputs.profile || 'custom' }}
+          name: hg5380a-${{ inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom') }}
           if-no-files-found: warn
           path: |
             bin/targets/airoha/an7583/*sysupgrade*
