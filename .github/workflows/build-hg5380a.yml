@@ -15,15 +15,15 @@ on:
         options:
           - minimal
           - full
-        default: minimal
+        default: full
 
-# 同一分支只保留最新一次构建。
+# 同一分支、同一档位只保留最新一次构建；minimal 与 full 互不取消。
 # 一次全量编译要 60~120 分钟，之前连续推送几次修复，导致 4 个构建并行跑，
 # 每个都在验证几乎同一件事，白烧 runner 时间。
 # 加了 cancel-in-progress 后，新推送会自动取消同分支的旧构建。
 # 注意：只对同 ref 生效，main/Ponwrt-5380A 之间互不影响。
 concurrency:
-  group: hg5380a-${{ github.ref }}
+  group: hg5380a-${{ github.ref }}-${{ inputs.profile || 'full' }}
   cancel-in-progress: true
 
 jobs:
@@ -99,7 +99,7 @@ jobs:
 
       - name: Trim feeds
         env:
-          PROFILE: ${{ inputs.profile || 'minimal' }}
+          PROFILE: ${{ inputs.profile || 'full' }}
         run: |
           # 两个档位都删掉对 HG5380A 完全无用的 feed。
           #
@@ -188,7 +188,7 @@ jobs:
 
       - name: Configure
         env:
-          PROFILE: ${{ inputs.profile || 'minimal' }}
+          PROFILE: ${{ inputs.profile || 'full' }}
         run: |
           echo "profile = $PROFILE"
           if [ "$PROFILE" = "full" ]; then
@@ -253,12 +253,20 @@ jobs:
             echo "设备未被选中，请检查 an7583.mk 里的设备名"; exit 1; }
           echo "--- package count ---"
           grep -c '^CONFIG_PACKAGE_.*=y' .config || true
+          if [ "$PROFILE" = "full" ]; then
+            echo "--- requested packages not selected after defconfig ---"
+            while IFS= read -r symbol; do
+              if ! grep -Fxq "$symbol=y" .config; then
+                echo "::warning::Requested package not selected: $symbol"
+              fi
+            done < <(sed -n 's/^\(CONFIG_PACKAGE_.*\)=y$/\1/p' configs/hg5380a-packages.config)
+          fi
 
       - name: Download sources
-        run: make download -j8 || true
+        run: make download -j8 || make download -j1 V=s
 
       - name: Compile
-        run: make -j$(nproc) || (make -j1 V=s 2>&1 | tail -n 300; false)
+        run: make -j$(nproc) || make -j1 V=s
 
       - name: Assemble U-Boot FIP (best effort)
         continue-on-error: true
@@ -311,7 +319,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hg5380a-${{ inputs.profile || 'minimal' }}
+          name: hg5380a-${{ inputs.profile || 'full' }}
           if-no-files-found: warn
           path: |
             bin/targets/airoha/an7583/*sysupgrade*
