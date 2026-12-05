@@ -10,20 +10,22 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: '构建档位：minimal=最小验证版（推荐首次），full=完整包集合'
+        description: '构建档位：minimal=最小验证版，full=完整包集合，custom=指定插件及全部可用 kmod'
         type: choice
         options:
           - minimal
           - full
+          - custom
         default: full
 
-# 同一分支、同一档位只保留最新一次构建；minimal 与 full 互不取消。
+# 同一分支、同一档位只保留最新一次构建；三个档位互不取消。
+# push 构建 custom，手动构建仍可选 minimal/full/custom。
 # 一次全量编译要 60~120 分钟，之前连续推送几次修复，导致 4 个构建并行跑，
 # 每个都在验证几乎同一件事，白烧 runner 时间。
 # 加了 cancel-in-progress 后，新推送会自动取消同分支的旧构建。
 # 注意：只对同 ref 生效，main/Ponwrt-5380A 之间互不影响。
 concurrency:
-  group: hg5380a-${{ github.ref }}-${{ inputs.profile || 'full' }}
+  group: hg5380a-${{ github.ref }}-${{ inputs.profile || 'custom' }}
   cancel-in-progress: true
 
 jobs:
@@ -99,7 +101,7 @@ jobs:
 
       - name: Trim feeds
         env:
-          PROFILE: ${{ inputs.profile || 'full' }}
+          PROFILE: ${{ inputs.profile || 'custom' }}
         run: |
           # 两个档位都删掉对 HG5380A 完全无用的 feed。
           #
@@ -112,6 +114,9 @@ jobs:
           #
           # 删掉后能减少克隆体积，也让 make defconfig 少解析大量无关 Kconfig。
           sed -i '/^src-git video /d; /^src-git telephony /d' feeds.conf.default
+          if [ "$PROFILE" = custom ]; then
+            grep -q '^src-git openclash ' feeds.conf.default || printf '%s\n' 'src-git openclash https://github.com/vernesong/OpenClash.git' >> feeds.conf.default
+          fi
           echo "profile = $PROFILE"
           cat feeds.conf.default
 
@@ -160,7 +165,12 @@ jobs:
           cp -a /tmp/owrt/package/libs/libffi package/libs/
 
       - name: Install feeds
-        run: ./scripts/feeds install -a
+        run: |
+          ./scripts/feeds install -a
+          if [ "${{ inputs.profile || 'custom' }}" = custom ]; then
+            ./scripts/feeds install -f -p openclash luci-app-openclash
+            test -f package/feeds/openclash/luci-app-openclash/Makefile
+          fi
 
       - name: Drop packages with Kconfig recursion
         # 这两组包在 feeds 的 Kconfig 里互相 select，触发 kconfig 的
@@ -188,10 +198,25 @@ jobs:
 
       - name: Configure
         env:
-          PROFILE: ${{ inputs.profile || 'full' }}
+          PROFILE: ${{ inputs.profile || 'custom' }}
         run: |
           echo "profile = $PROFILE"
-          if [ "$PROFILE" = "full" ]; then
+          if [ "$PROFILE" = custom ]; then
+            cp configs/an7583.config .config
+            # Remove explicit disabled kmods so ALL_KMODS defaults to m.
+            sed -i -E '/^# CONFIG_PACKAGE_kmod-.* is not set$/d; /^(# )?CONFIG_ALL_KMODS(=| is not set)/d; /^(# )?CONFIG_TARGET_DEVICE(_PACKAGES)?_airoha_an7583_DEVICE_.*(=| is not set)/d' .config
+            # Replace duplicate options instead of appending contradictory assignments.
+            python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('.config')
+          extra = Path('configs/hg5380a-custom.config').read_text().splitlines()
+          settings = {line.split('=', 1)[0]: line for line in extra if line.startswith('CONFIG_') and '=' in line}
+          settings['CONFIG_PACKAGE_dnsmasq'] = '# CONFIG_PACKAGE_dnsmasq is not set'
+          lines = [line for line in p.read_text().splitlines() if not any(re.match(r'^(?:# )?' + re.escape(key) + r'(?:=| is not set$)', line) for key in settings)]
+          p.write_text('\n'.join(lines + list(settings.values())) + '\n')
+          PY
+          elif [ "$PROFILE" = "full" ]; then
             cp configs/an7583.config .config
             sed -i '/^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_/d' .config
             echo 'CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5380a=y' >> .config
@@ -253,6 +278,20 @@ jobs:
             echo "设备未被选中，请检查 an7583.mk 里的设备名"; exit 1; }
           echo "--- package count ---"
           grep -c '^CONFIG_PACKAGE_.*=y' .config || true
+          if [ "$PROFILE" = custom ]; then
+            grep -Fxq CONFIG_ALL_KMODS=y .config
+            grep -Fxq CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5380a=y .config
+            for pkg in luci-app-openclash adblock-fast luci-app-adblock-fast vlmcsd luci-app-vlmcsd ttyd luci-app-ttyd miniupnpd-nftables luci-app-upnp dnsmasq-full kmod-phy-motorcomm kmod-airoha-paged-bosa kmod-airoha-en7572 kmod-airoha-xpon airoha-an7583-npu-firmware; do
+              grep -Fxq "CONFIG_PACKAGE_$pkg=y" .config || { echo "::error::Required custom package not selected: $pkg"; exit 1; }
+            done
+            echo '--- kernel module selections ---'
+            grep -c '^CONFIG_PACKAGE_kmod-.*=m$' .config
+            grep -c '^CONFIG_PACKAGE_kmod-.*=y$' .config
+            mkdir -p custom-buildinfo
+            cp .config custom-buildinfo/selected.config
+            grep -E '^CONFIG_PACKAGE_kmod-.*=[ym]$' .config > custom-buildinfo/kmod-selection.txt
+            for feed in packages luci routing pon_drivers pon_userspace openclash; do printf '%s ' "$feed"; git -C "feeds/$feed" rev-parse HEAD; done > custom-buildinfo/feeds-commits.txt
+          fi
           if [ "$PROFILE" = "full" ]; then
             echo "--- requested packages not selected after defconfig ---"
             while IFS= read -r symbol; do
@@ -269,6 +308,7 @@ jobs:
         run: make -j$(nproc) || make -j1 V=s
 
       - name: Assemble U-Boot FIP (best effort)
+        if: ${{ (inputs.profile || 'custom') != 'custom' }}
         continue-on-error: true
         run: |
           # 仓库 tools/ 里没有 fiptool，用 TF-A 自带的构建
@@ -315,11 +355,55 @@ jobs:
           fi
           find "$IMG" -maxdepth 1 -type f -name '*sysupgrade*' -printf '  %f  %s 字节\n'
 
+      - name: Verify custom firmware and module packages
+        if: ${{ (inputs.profile || 'custom') == 'custom' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG=bin/targets/airoha/an7583
+          mapfile -t manifests < <(find "$IMG" -maxdepth 1 -type f -name '*fiberhome_hg5380a*.manifest')
+          test "${#manifests[@]}" -gt 0
+          for pkg in luci-app-openclash adblock-fast luci-app-adblock-fast vlmcsd luci-app-vlmcsd ttyd luci-app-ttyd miniupnpd-nftables luci-app-upnp kmod-phy-motorcomm kmod-airoha-paged-bosa kmod-airoha-xpon airoha-an7583-npu-firmware; do
+            grep -hE "^$pkg[[:space:]]" "${manifests[@]}" >/dev/null || { echo "::error::Missing firmware package: $pkg"; exit 1; }
+          done
+          find bin/targets/airoha/an7583/packages bin/packages/aarch64_cortex-a53 -type f \( -name 'kmod-*.apk' -o -name 'kmod-*.ipk' \) -printf '%f\n' | sort -u > custom-buildinfo/kmod-artifacts.txt
+          test -s custom-buildinfo/kmod-artifacts.txt
+          wc -l custom-buildinfo/kmod-artifacts.txt
+          # Check the actual selected kernel and squashfs against the existing
+          # HG5380A KernelB (6 MiB) / apps (32 MiB) partition limits.
+          python3 - <<'PY'
+          import pathlib, struct
+          images = list(pathlib.Path('bin/targets/airoha/an7583').glob('*fiberhome_hg5380a*-sysupgrade.bin'))
+          assert images, 'HG5380A sysupgrade.bin missing'
+          for p in images:
+              data = p.read_bytes()
+              offsets = [i for i in range(0, len(data)-96, 131072) if data[i:i+4] == b'hsqs']
+              assert offsets, f'{p.name}: squashfs boundary not found'
+              off = offsets[0]
+              used = struct.unpack_from('<Q', data, off+40)[0]
+              assert 96 <= used <= len(data)-off, 'invalid squashfs length'
+              print(f'{p.name}: padded kernel={off}, squashfs={used}')
+              assert off <= 6*1024*1024, 'kernel exceeds KernelB 6 MiB'
+              assert used <= 32*1024*1024, 'squashfs exceeds apps 32 MiB'
+          PY
+          find bin/targets/airoha/an7583/packages bin/packages/aarch64_cortex-a53 -type f -print0 | sort -z | xargs -0 -r sha256sum > custom-buildinfo/packages-sha256.txt
+
+      - name: Upload custom module repository
+        if: ${{ (inputs.profile || 'custom') == 'custom' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hg5380a-custom-kmods-and-dependencies
+          if-no-files-found: error
+          path: |
+            bin/targets/airoha/an7583/packages/
+            bin/packages/aarch64_cortex-a53/
+            custom-buildinfo/
+
       - name: Upload firmware
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hg5380a-${{ inputs.profile || 'full' }}
+          name: hg5380a-${{ inputs.profile || 'custom' }}
           if-no-files-found: warn
           path: |
             bin/targets/airoha/an7583/*sysupgrade*
@@ -328,3 +412,5 @@ jobs:
             bin/targets/airoha/an7583/*.itb
             bin/targets/airoha/an7583/*.manifest
             bin/targets/airoha/an7583/config.buildinfo
+            bin/targets/airoha/an7583/sha256sums
+            custom-buildinfo/
