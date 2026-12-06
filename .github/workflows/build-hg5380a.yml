@@ -254,6 +254,25 @@ jobs:
           p.write_text(s)
           PY
 
+      - name: Make UBI fitblk explicitly selectable
+        run: |
+          # fitblk is HIDDEN upstream, so Kconfig ignores explicit =y when
+          # TARGET_PER_DEVICE_ROOTFS selects MODULE_DEFAULT_fitblk=m.
+          # Give this package a prompt before generating the package Kconfig.
+          # Its existing dependency on fit-check-sign remains intact.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('package/utils/fitblk/Makefile')
+          s = p.read_text()
+          block = re.search(r'^define Package/fitblk\n.*?^endef$', s, re.M | re.S)
+          assert block, 'fitblk package definition missing'
+          new, n = re.subn(r'^\s*HIDDEN\s*:?=\s*1[ \t]*\n', '', block.group(), flags=re.M)
+          assert n == 1, 'unexpected fitblk visibility definition'
+          assert 'DEPENDS:=+fit-check-sign' in new
+          p.write_text(s[:block.start()] + new + s[block.end():])
+          PY
+
       - name: Configure
         env:
           PROFILE: ${{ inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom') }}
@@ -353,6 +372,10 @@ jobs:
               exit 1
             fi
           fi
+          # Validate the final Kconfig result after BOTH defconfig passes.
+          # Do not bypass dependency resolution by editing .config afterwards.
+          echo "--- FIT package selection after final defconfig ---"
+          grep -E '^(# )?CONFIG_(PACKAGE_(fitblk|fit-check-sign)|MODULE_DEFAULT_fitblk)(=| is not set)' .config || true
           echo "--- UBI device selection ---"
           grep -Fxq CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5580a-ubi=y .config
           test "$(grep -c '^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_.*=y$' .config)" -eq 1
