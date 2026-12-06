@@ -1,4 +1,4 @@
-name: Build HG5380A (AN7583 FiberHome)
+name: Build HG5380A / HG5580A UBI (AN7583 FiberHome)
 
 # 适配 Li-tian-suo/ponwrt（pbs05/ponwrt 的 fork）
 # 前置：仓库里需要有 board/ 目录（本包提供的两个文件）
@@ -48,56 +48,89 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential clang flex bison g++ gawk \
             gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
-            python3-setuptools rsync swig unzip zlib1g-dev file wget
+            python3-setuptools rsync swig unzip zlib1g-dev file wget device-tree-compiler u-boot-tools
 
       - name: Apply board files
         run: |
-          test -f board/an7583-fiberhome-hg5380a.dts
-          cp board/an7583-fiberhome-hg5380a.dts target/linux/airoha/dts/
-
-          # 仓库自带的 an7583.mk 里已经有一份 Device/fiberhome_hg5380a，
-          # 但它的 DEVICE_PACKAGES 是从 AN7581 抄来的，含 kmod-airoha-paged-bosa。
-          # 该包在 openwrt-pon-drivers 里的声明是：
-          #     DEPENDS:=@TARGET_airoha_an7581 +kmod-airoha-pon-frontend
-          # 即只对 AN7581 可见，AN7583 下根本不存在这个符号。结果镜像打包时报：
-          #     ERROR: unable to select packages:
-          #       kmod-airoha-paged-bosa (no such package)
-          # AN7583 用的是 EN7572 前端，正确的 DEVICE_PACKAGES 在 snippet 里。
+          # image/Makefile uses DEVICE_DTS_DIR := ../dts, so the DTS files must
+          # land in target/linux/airoha/dts/; the board/ copies are only the
+          # source of truth in git.
           #
-          # 原来的写法是 `if ! grep -q fiberhome_hg5380a ...; then 追加`，
-          # 因为旧定义已经存在，grep 命中，snippet 永远不会被追加。
-          # 改为：先精确删掉旧块（含 TARGET_DEVICES 行，避免重复注册），再追加。
+          # The device tree was split so the stock and UBI layouts can share one
+          # hardware description.  All four files are needed -- DEVICE_DTS for
+          # the UBI variant is an7583-fiberhome-hg5580a-ubi, which includes the
+          # common dtsi and the UBI parts dtsi.
+          for f in an7583-fiberhome-hg5580a-common.dtsi \
+                   an7583-fiberhome-hg5580a.dts \
+                   an7583-fiberhome-hg5580a-ubi.dts \
+                   an758x-fiberhome-hg5580a-stock-parts.dtsi \
+                   an758x-fiberhome-hg5580a-ubi-parts.dtsi; do
+            test -f "target/linux/airoha/dts/$f" || {
+              echo "::error::target/linux/airoha/dts/$f is missing"; exit 1; }
+          done
+          echo "all DTS files present"
+          grep -Fq '#include "an758x-fiberhome-hg5580a-ubi-parts.dtsi"' target/linux/airoha/dts/an7583-fiberhome-hg5580a-ubi.dts
+
+          # Sanity: the UBI device tree must describe the UBI layout, not the
+          # stock one.  This caught a real bug where DEVICE_DTS pointed at the
+          # stock dts and the image shipped with root=/dev/mtdblock5.
+          grep -q 'compatible = "linux,ubi"' \
+            target/linux/airoha/dts/an758x-fiberhome-hg5580a-ubi-parts.dtsi || {
+            echo "::error::UBI parts dtsi does not declare linux,ubi"; exit 1; }
+          grep -q 'ubi.block=0,fit' \
+            target/linux/airoha/dts/an758x-fiberhome-hg5580a-ubi-parts.dtsi || {
+            echo "::error::UBI bootargs missing ubi.block=0,fit"; exit 1; }
+
+          # Register Device/fiberhome_hg5580a-ubi exactly once.
           python3 - <<'PY'
-          import re, pathlib, sys
+          import pathlib, sys
           p = pathlib.Path('target/linux/airoha/image/an7583.mk')
           s = p.read_text()
-          pat = re.compile(
-              r'define Device/fiberhome_hg5380a\n(?:.*?\n)*?endef\n'
-              r'TARGET_DEVICES \+= fiberhome_hg5380a\n'
-          )
-          new, n = pat.subn('', s, count=1)
-          if n != 1:
-              sys.exit('ERROR: 未找到旧的 Device/fiberhome_hg5380a 定义，'
-                       '请检查 an7583.mk 结构是否变化')
-          p.write_text(new)
-          print('removed old Device/fiberhome_hg5380a block')
+
+          marker = 'define Device/fiberhome_hg5580a-ubi'
+          if marker in s:
+              print('definition already present, leaving it alone')
+              sys.exit(0)
+
+          snippet = pathlib.Path('board/hg5580a-ubi.mk.snippet')
+          if not snippet.is_file():
+              sys.exit('ERROR: board/hg5580a-ubi.mk.snippet is missing')
+          p.write_text(s.rstrip('\n') + '\n\n' + snippet.read_text())
+          print('appended fiberhome_hg5580a-ubi definition')
           PY
 
-          cat board/an7583.mk.snippet >> target/linux/airoha/image/an7583.mk
+          n_def=$(grep -c '^define Device/fiberhome_hg5580a-ubi$' \
+                    target/linux/airoha/image/an7583.mk || true)
+          n_td=$(grep -c '^TARGET_DEVICES += fiberhome_hg5580a-ubi$' \
+                    target/linux/airoha/image/an7583.mk || true)
+          echo "define=$n_def TARGET_DEVICES=$n_td"
+          [ "$n_def" = "1" ] && [ "$n_td" = "1" ] || {
+            echo "::error::fiberhome_hg5580a-ubi must be defined exactly once"; exit 1; }
 
-          echo "--- 应用后的 device 定义 ---"
-          sed -n '/define Device\/fiberhome_hg5380a/,/^TARGET_DEVICES += fiberhome_hg5380a/p' \
-            target/linux/airoha/image/an7583.mk
-          # kmod-airoha-paged-bosa 必须出现：本机光模块是 UX3363，
-          # 只有这个包里的 airoha-paged-bosa-ux3363.c 能驱动它。
-          # 上游 feed 给这个包的 DEPENDS 只写了 @TARGET_airoha_an7581，
-          # AN7583 下选不中；由下面的 "Patch pon-drivers for AN7583" 步骤修正。
-          #
-          # sed 先把注释剥掉再 grep，避免命中说明性注释。
-          if ! sed 's/#.*//' target/linux/airoha/image/an7583.mk | grep -q 'paged-bosa'; then
-            echo "::error::an7583.mk 缺少 kmod-airoha-paged-bosa，UX3363 光模块将无驱动可用"
+          # The UBI variant is useless without fitblk: it is what releases the
+          # rootfs carried inside the uImage.FIT as a block device.
+          if ! sed -n '/define Device\/fiberhome_hg5580a-ubi/,/^TARGET_DEVICES += fiberhome_hg5580a-ubi/p' \
+                 target/linux/airoha/image/an7583.mk \
+               | sed 's/#.*//' | grep -q 'fitblk'; then
+            echo "::error::hg5580a-ubi block lacks fitblk"; exit 1
+          fi
+
+          # KERNEL_LOADADDR must be set explicitly.  The platform default is
+          # 0x80200000, which overlaps the NPU reserved windows in an7583.dtsi
+          # (they start at 0x84000000); a 28 MiB lzma kernel loaded there grows
+          # past the boundary and lmb aborts with
+          #   Unable to allocate memory 0x80200000 for loading OS
+          # This was reproduced on hardware and fixed by moving to 0x88000000,
+          # so a regression here would only surface on a real board -- catch it
+          # at build time instead.
+          block=$(sed -n '/define Device\/fiberhome_hg5580a-ubi/,/^TARGET_DEVICES += fiberhome_hg5580a-ubi/p' \
+                  target/linux/airoha/image/an7583.mk)
+          if ! printf '%s\n' "$block" | sed 's/#.*//' | grep -q 'KERNEL_LOADADDR *:= *0x88000000'; then
+            echo "::error::hg5580a-ubi must set KERNEL_LOADADDR := 0x88000000 (NPU window collision)"
+            printf '%s\n' "$block" | grep -n 'KERNEL_LOADADDR' || true
             exit 1
           fi
+          echo "KERNEL_LOADADDR check passed"
 
       - name: Trim feeds
         env:
@@ -244,7 +277,7 @@ jobs:
           elif [ "$PROFILE" = "full" ]; then
             cp configs/an7583.config .config
             sed -i '/^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_/d' .config
-            echo 'CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5380a=y' >> .config
+            echo 'CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5580a-ubi=y' >> .config
             if [ -f configs/hg5380a-packages.config ]; then
               grep '^CONFIG_PACKAGE_' configs/hg5380a-packages.config >> .config || true
             fi
@@ -255,7 +288,7 @@ jobs:
             grep -v '^CONFIG_PACKAGE_[A-Za-z0-9_.-]*=y$' .config > .config.trim || true
             mv .config.trim .config
             sed -i '/^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_/d' .config
-            echo 'CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5380a=y' >> .config
+            echo 'CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5580a-ubi=y' >> .config
             cat >> .config <<'EOF'
           CONFIG_PACKAGE_luci-base=y
           CONFIG_PACKAGE_luci-mod-admin-full=y
@@ -286,7 +319,12 @@ jobs:
           EOF
             sed -i 's/^ *//' .config
           fi
-          # 两个档位都要的板级驱动与 PON 组件（设备级 DEVICE_PACKAGES 在本仓库不生效，显式加）
+          # All three profiles require the shared UBI hardware and upgrade path.
+          # Remove stale values before forcing these packages into the image.
+          for pkg in fitblk fit-check-sign ubi-utils uboot-envtools kmod-phy-motorcomm kmod-airoha-paged-bosa kmod-airoha-pon-frontend kmod-nf-conntrack-bridge airoha-an7583-npu-firmware e2fsprogs; do
+            sed -i -E "/^(# )?CONFIG_PACKAGE_$pkg(=| is not set)/d" .config
+            printf 'CONFIG_PACKAGE_%s=y\n' "$pkg" >> .config
+          done
           cat >> .config <<'EOF'
           CONFIG_PACKAGE_kmod-phy-airoha-en8811h=y
           CONFIG_PACKAGE_kmod-airoha-en7572=y
@@ -315,14 +353,18 @@ jobs:
               exit 1
             fi
           fi
-          echo "--- device selection ---"
-          grep -E '^CONFIG_TARGET_DEVICE_airoha' .config | grep '=y' || {
-            echo "设备未被选中，请检查 an7583.mk 里的设备名"; exit 1; }
+          echo "--- UBI device selection ---"
+          grep -Fxq CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5580a-ubi=y .config
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_.*=y$' .config)" -eq 1
+          grep -Fxq CONFIG_TARGET_ROOTFS_INITRAMFS=y .config
+          for pkg in fitblk fit-check-sign ubi-utils uboot-envtools kmod-phy-motorcomm kmod-airoha-paged-bosa kmod-airoha-pon-frontend kmod-airoha-xpon kmod-nf-conntrack-bridge airoha-ponctl airoha-pond luci-app-pon airoha-an7583-npu-firmware; do
+            grep -Fxq "CONFIG_PACKAGE_$pkg=y" .config || { echo "::error::Required UBI package missing: $pkg"; exit 1; }
+          done
           echo "--- package count ---"
           grep -c '^CONFIG_PACKAGE_.*=y' .config || true
           if [ "$PROFILE" = custom ]; then
             grep -Fxq CONFIG_ALL_KMODS=y .config
-            grep -Fxq CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5380a=y .config
+            grep -Fxq CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5580a-ubi=y .config
             for pkg in luci-app-openclash adblock-fast luci-app-adblock-fast vlmcsd luci-app-vlmcsd ttyd luci-app-ttyd miniupnpd-nftables luci-app-upnp dnsmasq-full kmod-phy-motorcomm kmod-airoha-paged-bosa kmod-airoha-en7572 kmod-airoha-xpon airoha-an7583-npu-firmware; do
               grep -Fxq "CONFIG_PACKAGE_$pkg=y" .config || { echo "::error::Required custom package not selected: $pkg"; exit 1; }
             done
@@ -367,53 +409,44 @@ jobs:
         id: compile
         run: make -j$(nproc) || make -j1 V=s
 
-      - name: Assemble U-Boot FIP (best effort)
-        if: ${{ (inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom')) != 'custom' }}
-        continue-on-error: true
-        run: |
-          # 仓库 tools/ 里没有 fiptool，用 TF-A 自带的构建
-          if [ ! -x staging_dir/host/bin/fiptool ]; then
-            git clone --depth 1 https://github.com/ARM-software/arm-trusted-firmware /tmp/atf || true
-            # 必须在 TF-A 根目录跑，并给出可写的 BUILD_DIR，否则会尝试 mkdir /tools
-            make -C /tmp/atf/tools/fiptool BUILD_DIR=/tmp/atf/build -j"$(nproc)" || true
-            FIP=$(find /tmp/atf -type f -name fiptool -perm -u+x 2>/dev/null | head -1)
-            echo "found fiptool: ${FIP:-none}"
-            [ -n "$FIP" ] && cp "$FIP" staging_dir/host/bin/fiptool || true
-          fi
-          ls -l staging_dir/host/bin/fiptool || true
-          IMG="staging_dir/target-aarch64_cortex-a53_musl/image"
-          ls -l "$IMG" | head -30 || true
-          if [ -f "$IMG/an7583-bl2.bin" ]; then
-            staging_dir/host/bin/fiptool create --tb-fw "$IMG/an7583-bl2.bin" \
-              "$IMG/an7583_hg5380a-bl2.fip" && cp "$IMG/an7583_hg5380a-bl2.fip" bin/targets/airoha/an7583/preloader.bin
-          fi
-          if [ -f "$IMG/an7583-bl31.lzma" ] && [ -f "$IMG/an7583_hg5380a-u-boot.lzma" ]; then
-            staging_dir/host/bin/fiptool create --soc-fw "$IMG/an7583-bl31.lzma" \
-              --nt-fw "$IMG/an7583_hg5380a-u-boot.lzma" "$IMG/an7583_hg5380a-bl31-u-boot.fip" && \
-              cp "$IMG/an7583_hg5380a-bl31-u-boot.fip" bin/targets/airoha/an7583/bl31-uboot.fip
-          fi
-          ls -l bin/targets/airoha/an7583/ || true
-
       - name: List artifacts
         if: always()
         run: find bin/targets/airoha/an7583 -maxdepth 1 -type f -printf '%f  %s\n' 2>/dev/null || true
 
-      - name: Verify firmware was produced
-        # Upload firmware 用的是 if-no-files-found: warn，而 path 里包含
-        # config.buildinfo（每次都会生成），所以这个告警永远不会触发。
-        # 结果是「编译失败、一个固件都没有」也可能表现为构建成功。
-        # 这里显式要求至少存在一个 sysupgrade 镜像，否则让构建失败。
+      - name: Verify UBI FIT firmware and recovery
+        id: verify-ubi
+        shell: bash
         run: |
+          set -euo pipefail
           IMG=bin/targets/airoha/an7583
-          echo "--- $IMG 下的文件 ---"
-          ls -l "$IMG" 2>/dev/null || true
-          N=$(find "$IMG" -maxdepth 1 -type f -name '*sysupgrade*' 2>/dev/null | wc -l)
-          echo "sysupgrade 镜像数量: $N"
-          if [ "$N" -eq 0 ]; then
-            echo "::error::没有生成任何 sysupgrade 镜像，构建虽然返回 0 但产物缺失"
-            exit 1
+          mapfile -t sys < <(find "$IMG" -maxdepth 1 -type f -name '*fiberhome_hg5580a-ubi-squashfs-sysupgrade.itb')
+          mapfile -t rec < <(find "$IMG" -maxdepth 1 -type f -name '*fiberhome_hg5580a-ubi-initramfs-recovery.itb')
+          test "${#sys[@]}" -eq 1
+          test "${#rec[@]}" -eq 1
+          test -z "$(find "$IMG" -maxdepth 1 -type f -name '*sysupgrade.bin' -print -quit)"
+          dumpimage -l "${sys[0]}"
+          dumpimage -l "${rec[0]}"
+          python3 scripts/verify-hg53xx-ubi-fit.py "${sys[0]}" "${rec[0]}"
+          test -x staging_dir/host/bin/fwtool
+          staging_dir/host/bin/fwtool -i /tmp/hg53xx-metadata.json "${sys[0]}"
+          python3 - <<'PY'
+          import json
+          m = json.load(open('/tmp/hg53xx-metadata.json'))
+          supported = set(m.get('supported_devices', []))
+          assert {'fiberhome,hg5580a-ubi', 'fiberhome,hg5380a-ubi'} <= supported, supported
+          print('UBI-only image compatibility:', sorted(supported))
+          assert not {'fiberhome,hg5580a', 'fiberhome,hg5380a'} & supported
+          PY
+          # Verify critical runtime packages in the only selected device's manifest.
+          mapfile -t manifests < <(find "$IMG" -maxdepth 1 -type f -name '*fiberhome_hg5580a-ubi*.manifest')
+          if [ "${#manifests[@]}" -eq 0 ]; then
+            mapfile -t manifests < <(find "$IMG" -maxdepth 1 -type f -name '*airoha-an7583.manifest')
           fi
-          find "$IMG" -maxdepth 1 -type f -name '*sysupgrade*' -printf '  %f  %s 字节\n'
+          test "${#manifests[@]}" -eq 1
+          for pkg in fitblk fit-check-sign ubi-utils uboot-envtools kmod-phy-motorcomm kmod-airoha-paged-bosa kmod-airoha-xpon kmod-nf-conntrack-bridge airoha-ponctl airoha-pond luci-app-pon airoha-an7583-npu-firmware; do
+            grep -hE "^$pkg[[:space:]]" "${manifests[@]}" >/dev/null || { echo "::error::Missing UBI runtime package: $pkg"; exit 1; }
+          done
+          sha256sum "${sys[@]}" "${rec[@]}"
 
       - name: Verify custom firmware and module packages
         if: ${{ (inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom')) == 'custom' }}
@@ -421,13 +454,13 @@ jobs:
         run: |
           set -euo pipefail
           IMG=bin/targets/airoha/an7583
-          mapfile -t manifests < <(find "$IMG" -maxdepth 1 -type f -name '*fiberhome_hg5380a*.manifest')
+          mapfile -t manifests < <(find "$IMG" -maxdepth 1 -type f -name '*fiberhome_hg5580a-ubi*.manifest')
           # This target can emit a shared target manifest, as confirmed by the
           # successful full build. Accept it only when the sole selected device
           # is HG5380A.
           if [ "${#manifests[@]}" -eq 0 ]; then
             test "$(grep -c '^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_.*=y$' .config)" -eq 1
-            grep -Fxq CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5380a=y .config
+            grep -Fxq CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_fiberhome_hg5580a-ubi=y .config
             mapfile -t manifests < <(find "$IMG" -maxdepth 1 -type f -name '*airoha-an7583.manifest')
           fi
           test "${#manifests[@]}" -eq 1
@@ -437,30 +470,13 @@ jobs:
           find bin/targets/airoha/an7583/packages bin/packages/aarch64_cortex-a53 -type f \( -name 'kmod-*.apk' -o -name 'kmod-*.ipk' \) -printf '%f\n' | sort -u > custom-buildinfo/kmod-artifacts.txt
           test -s custom-buildinfo/kmod-artifacts.txt
           wc -l custom-buildinfo/kmod-artifacts.txt
-          # Check the actual selected kernel and squashfs against the existing
-          # HG5380A KernelB (6 MiB) / apps (32 MiB) partition limits.
-          python3 - <<'PY'
-          import pathlib, struct
-          images = list(pathlib.Path('bin/targets/airoha/an7583').glob('*fiberhome_hg5380a*-sysupgrade.bin'))
-          assert images, 'HG5380A sysupgrade.bin missing'
-          for p in images:
-              data = p.read_bytes()
-              offsets = [i for i in range(0, len(data)-96, 131072) if data[i:i+4] == b'hsqs']
-              assert offsets, f'{p.name}: squashfs boundary not found'
-              off = offsets[0]
-              used = struct.unpack_from('<Q', data, off+40)[0]
-              assert 96 <= used <= len(data)-off, 'invalid squashfs length'
-              print(f'{p.name}: padded kernel={off}, squashfs={used}')
-              assert off <= 6*1024*1024, 'kernel exceeds KernelB 6 MiB'
-              assert used <= 32*1024*1024, 'squashfs exceeds apps 32 MiB'
-          PY
           find bin/targets/airoha/an7583/packages bin/packages/aarch64_cortex-a53 -type f -print0 | sort -z | xargs -0 -r sha256sum > custom-buildinfo/packages-sha256.txt
 
       - name: Upload custom module repository
         if: ${{ always() && steps.compile.outcome == 'success' && (inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom')) == 'custom' }}
         uses: actions/upload-artifact@v4
         with:
-          name: hg5380a-custom-kmods-and-dependencies
+          name: hg5380a-ubi-custom-kmods-and-dependencies
           if-no-files-found: error
           path: |
             bin/targets/airoha/an7583/packages/
@@ -469,15 +485,13 @@ jobs:
 
       - name: Upload firmware
         uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ success() && steps.verify-ubi.outcome == 'success' }}
         with:
-          name: hg5380a-${{ inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom') }}
-          if-no-files-found: warn
+          name: hg5380a-ubi-${{ inputs.profile || (contains(github.event.head_commit.message, '[build-full]') && 'full' || 'custom') }}
+          if-no-files-found: error
           path: |
-            bin/targets/airoha/an7583/*sysupgrade*
-            bin/targets/airoha/an7583/preloader.bin
-            bin/targets/airoha/an7583/*.fip
-            bin/targets/airoha/an7583/*.itb
+            bin/targets/airoha/an7583/*fiberhome_hg5580a-ubi-squashfs-sysupgrade.itb
+            bin/targets/airoha/an7583/*fiberhome_hg5580a-ubi-initramfs-recovery.itb
             bin/targets/airoha/an7583/*.manifest
             bin/targets/airoha/an7583/config.buildinfo
             bin/targets/airoha/an7583/sha256sums

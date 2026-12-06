@@ -41,6 +41,9 @@ The authors and contributors are not responsible for device damage, network serv
 
 ## FiberHome HG5580A / HG5380A (AN7583)
 
+> **HG5380A CI default: UBI only.** All three profiles (minimal/full/custom) in `build-hg5380a.yml` now select the shared `fiberhome_hg5580a-ubi` device. Download the `hg5380a-ubi-*` artifact and use its `*-ubi-squashfs-sysupgrade.itb` only on an already initialized compatible UBI installation. The `*-ubi-initramfs-recovery.itb` is for the recovery boot path. Old HG5380A BIN artifacts are stock-layout builds, not UBI upgrades. Do not rename or force-flash them. Existing bootloader and factory/identity/calibration data are not part of these CI builds.
+
+
 Both units are the same AN7583 design with a different optical front end and
 2.5G PHY, and the image is shared, so one build flashes either board.
 

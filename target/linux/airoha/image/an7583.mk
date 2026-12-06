@@ -238,6 +238,7 @@ TARGET_DEVICES += fiberhome_hg5580a
 # mtd3 factory / mtd4 bosacal / mtd5 identity），所以要用这个 -ubi 变体。
 # ---------------------------------------------------------------------------
 define Device/fiberhome_hg5580a-ubi
+	SUPPORTED_DEVICES := fiberhome,hg5580a-ubi fiberhome,hg5380a-ubi
 	$(call Device/FitImageLzma)
 	DEVICE_VENDOR := FiberHome
 	DEVICE_MODEL := HG5580A
